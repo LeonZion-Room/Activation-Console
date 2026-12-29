@@ -32,9 +32,9 @@ async function setSettings(env, key, value) {
     .bind(key, value).run();
 }
 
-async function opRecord(env, action, detail, ip) {
-  await env.DB.prepare("INSERT INTO op_logs(operator,action,detail,client_ip) VALUES('admin',?,?,?)")
-    .bind(action, detail, ip).run();
+async function opRecord(env, action, detail, ip, operator = "admin") {
+  await env.DB.prepare("INSERT INTO op_logs(operator,action,detail,client_ip) VALUES(?,?,?,?)")
+    .bind(operator, action, detail, ip).run();
 }
 
 async function checkRecord(env, code, ip, result, msg) {
@@ -203,6 +203,50 @@ async function hInfo(env, request) {
   return ok({ service: "activate-center", time: now() });
 }
 
+/* 外部接口：关闭指定项目卡片的激活（单向；与 Python FastAPI 版 /api/v1/project/deactivate 行为一致）
+   鉴权：X-Auth-Key（客户端全局密钥）或 X-Token（管理端会话）二选一；入参 {"project_code":"..."} 或 {"id":<id>} */
+async function hProjectDeactivate(env, request) {
+  const ip = request.headers.get("cf-connecting-ip") || "";
+  const key = request.headers.get("x-auth-key") || "";
+  const s = await getSettings(env);
+  let authVia = null;
+  if (key && hmacEq(key, s.auth_key || "")) authVia = "X-Auth-Key";
+  else if (await adminAuth(env, request)) authVia = "X-Token";
+  if (!authVia) return bad("未授权：X-Auth-Key 或 X-Token 无效", 401);
+
+  const b = await readJson(request);
+  if (b == null || typeof b !== "object" || Array.isArray(b)) return bad("请求体必须为 JSON 对象");
+  let projectCode = b.project_code;
+  let pid = b.id;
+  if (projectCode != null && typeof projectCode !== "string") return bad("project_code 非法");
+  if (typeof projectCode === "string") projectCode = projectCode.trim();
+  if (typeof pid === "boolean") return bad("id 非法");
+  if (typeof pid === "string" && /^\d+$/.test(pid.trim())) pid = parseInt(pid.trim(), 10);
+  if (pid != null && !Number.isInteger(pid)) return bad("id 非法");
+
+  let row = null;
+  if (projectCode) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(projectCode)) return bad("project_code 非法");
+    row = await env.DB.prepare("SELECT * FROM projects WHERE project_code=?").bind(projectCode).first();
+  } else if (pid != null) {
+    if (pid <= 0) return bad("id 非法");
+    row = await env.DB.prepare("SELECT * FROM projects WHERE id=?").bind(pid).first();
+  } else {
+    return bad("缺少 project_code 或 id");
+  }
+  if (!row) return bad("项目不存在", 404);
+
+  const already = !row.is_activate;
+  await env.DB.prepare("UPDATE projects SET is_activate=0, status='stopped' WHERE id=?").bind(row.id).run();
+  await opRecord(env, "外部停用",
+    `#${row.id} ${row.name}(${row.project_code}) via ${authVia}` + (already ? "（已停用，幂等）" : ""), ip, "external");
+  return ok({
+    id: row.id, project_code: row.project_code, name: row.name,
+    is_activate: false, status: "stopped", already_inactive: already,
+    message: already ? "already inactive" : "deactivated", auth_via: authVia,
+  });
+}
+
 async function hLogCheck(env, url) {
   const page = Math.max(1, parseInt(url.searchParams.get("page") || "1", 10));
   const size = Math.min(Math.max(parseInt(url.searchParams.get("size") || "20", 10), 1), 100);
@@ -265,6 +309,7 @@ export default {
       /* ------------- 客户端开放接口（X-Auth-Key 自主鉴权） ------------- */
       if (m === "GET" && p === "/api/v1/project/check") return await hCheck(env, request, url);
       if (m === "GET" && p === "/api/v1/info") return await hInfo(env, request);
+      if (m === "POST" && p === "/api/v1/project/deactivate") return await hProjectDeactivate(env, request);
 
       /* 以下均为管理端，需登录会话 */
       if (!(await adminAuth(env, request))) return bad("未登录或会话已过期", 401);

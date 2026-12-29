@@ -72,6 +72,22 @@ curl "https://activation.szdptk.com/api/v1/project/check?project_code=svc-backup
 | DELETE | /api/v1/project/delete/{id} | 删除 |
 | POST | /api/v1/project/batch | 批量 |
 | GET | /api/v1/project/check | **心跳校验（X-Auth-Key）** |
+| POST | /api/v1/project/deactivate | **外部停用（X-Auth-Key 或 X-Token；单向关闭，幂等）** |
 | GET | /api/v1/info | 服务信息（X-Auth-Key） |
 | GET | /api/v1/log/check \| operate | 日志 |
 | GET/PUT | /api/v1/settings | 设置 |
+
+## 外部停用接口 `POST /api/v1/project/deactivate`
+
+供外部服务直接关闭某张卡片的激活（单向：只停用，不提供重新激活；重新激活仍走管理端）。
+
+- **鉴权**：`X-Auth-Key: <全局密钥>`（与 `/project/check` 同一套）或管理端 `X-Token`，二选一；都无效/缺失 → HTTP 401 `{"code":401,"msg":"未授权：X-Auth-Key 或 X-Token 无效","data":null}`。
+- **入参**：JSON body，`{"project_code":"<编码>"}`，兼容 `{"id": <卡片id>}`（同时给出时以 `project_code` 为准）。
+- **行为**：卡片 `is_activate=0`、`status='stopped'`，写操作日志（`operator='external'`、`action='外部停用'`）；之后该卡片 `/project/check` 立即返回 `is_activate:false`。
+- **返回**（统一结构 `code/msg/data`）：
+  - 200 成功：`{"code":0,"msg":"success","data":{"id":..,"project_code":"..","name":"..","is_activate":false,"status":"stopped","already_inactive":false,"message":"deactivated","auth_via":"X-Auth-Key"}}`
+  - 已停用再次调用：200 幂等，`data.already_inactive=true`、`data.message="already inactive"`
+  - 400：缺 `project_code`/`id`、`project_code` 非法（须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`）、`id` 非法、请求体非 JSON 对象
+  - 404：项目不存在
+  - 401：鉴权失败
+- **测试**：`tests/test_deactivate.py`（Python 版逻辑，`uv run python ..\\tests\\test_deactivate.py`，在 `python-fastapi` 目录下执行）与 `tests/test_deactivate_js.mjs`（JS 版，`node tests/test_deactivate_js.mjs`）。

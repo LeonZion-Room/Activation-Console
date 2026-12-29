@@ -7,6 +7,7 @@
 """
 import hashlib
 import hmac
+import re
 import secrets
 from datetime import datetime, timezone
 from typing import Optional
@@ -59,11 +60,11 @@ def _hmac_eq(a: str, b: str) -> bool:
     return hmac.compare_digest((a or "").encode(), (b or "").encode())
 
 
-async def _op_record(request: Request, action: str, detail: str):
+async def _op_record(request: Request, action: str, detail: str, operator: str = "admin"):
     await (
         _db(request)
-        .prepare("INSERT INTO op_logs(operator,action,detail,client_ip) VALUES('admin',?,?,?)")
-        .bind(action, detail, _ip(request))
+        .prepare("INSERT INTO op_logs(operator,action,detail,client_ip) VALUES(?,?,?,?)")
+        .bind(operator, action, detail, _ip(request))
         .run()
     )
 
@@ -213,6 +214,85 @@ async def client_info(request: Request, x_auth_key: Optional[str] = Header(None)
     return ok({"service": "activate-center", "time": now_ts()})
 
 
+PROJECT_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+async def _client_or_admin_auth(request: Request) -> Optional[str]:
+    """外部接口鉴权：X-Auth-Key（与 /project/check 同一套全局密钥）或管理端 X-Token 会话，二选一。
+    通过返回方式标签（"X-Auth-Key" / "X-Token"），均不通过返回 None。"""
+    key = request.headers.get("x-auth-key") or ""
+    if key:
+        s = await _settings(request)
+        if _hmac_eq(key, s.get("auth_key") or ""):
+            return "X-Auth-Key"
+    if await admin_ok(request):
+        return "X-Token"
+    return None
+
+
+@app.post(f"{API_PREFIX}/project/deactivate")
+async def project_deactivate(request: Request):
+    """外部接口：关闭指定项目卡片的激活（单向，不提供重新激活）。
+
+    - 鉴权：X-Auth-Key（客户端全局密钥）或 X-Token（管理端会话），二选一；无效/缺失 → 401。
+    - 入参：JSON {"project_code":"<编码>"}，兼容 {"id": <卡片id>}（同时给出时以 project_code 为准）。
+    - 行为：is_activate=0、status='stopped'，写操作日志（operator=external）；之后 /project/check 立即返回 is_activate:false。
+    - 幂等：已停用再次调用 → 200，data.already_inactive=true（message="already inactive"）。
+    """
+    auth_mode = await _client_or_admin_auth(request)
+    if auth_mode is None:
+        raise HTTPException(401, "未授权：X-Auth-Key 或 X-Token 无效")
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "请求体必须为 JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "请求体必须为 JSON 对象")
+    project_code = body.get("project_code")
+    pid = body.get("id")
+    if project_code is not None and not isinstance(project_code, str):
+        raise HTTPException(400, "project_code 非法")
+    if isinstance(project_code, str):
+        project_code = project_code.strip()
+    if isinstance(pid, bool):
+        raise HTTPException(400, "id 非法")
+    if isinstance(pid, str) and pid.strip().isdigit():
+        pid = int(pid.strip())
+    if pid is not None and not isinstance(pid, int):
+        raise HTTPException(400, "id 非法")
+    if project_code:
+        if not PROJECT_CODE_RE.match(project_code):
+            raise HTTPException(400, "project_code 非法")
+        where, args = "project_code=?", [project_code]
+    elif pid is not None:
+        if pid <= 0:
+            raise HTTPException(400, "id 非法")
+        where, args = "id=?", [pid]
+    else:
+        raise HTTPException(400, "缺少 project_code 或 id")
+    db = _db(request)
+    row = await db.prepare(f"SELECT * FROM projects WHERE {where}").bind(*args).first()
+    if row is None:
+        raise HTTPException(404, "项目不存在")
+    already = not bool(row.is_activate)
+    await db.prepare("UPDATE projects SET is_activate=0, status='stopped' WHERE id=?").bind(row.id).run()
+    await _op_record(
+        request, "外部停用",
+        f"#{row.id} {row.name}({row.project_code}) via {auth_mode}" + ("（已停用，幂等）" if already else ""),
+        operator="external",
+    )
+    return ok({
+        "id": row.id,
+        "project_code": row.project_code,
+        "name": row.name,
+        "is_activate": False,
+        "status": "stopped",
+        "already_inactive": already,
+        "message": "already inactive" if already else "deactivated",
+        "auth_via": auth_mode,
+    })
+
+
 # ---------- 管理端（需登录会话） ----------
 @app.get(f"{API_PREFIX}/dashboard")
 async def dashboard(request: Request):
@@ -246,8 +326,10 @@ async def group_add(body: GroupIn, request: Request):
         r = await (_db(request).prepare("INSERT INTO groups(name,remark) VALUES(?,?)")
                    .bind(body.name, body.remark).run())
         gid = r.meta.last_row_id
-    except Exception:
-        raise HTTPException(400, "分组已存在")
+    except Exception as e:
+        if "UNIQUE" in str(e).upper():
+            raise HTTPException(400, "分组已存在")
+        raise HTTPException(500, f"创建分组失败: {e}")
     await _op_record(request, "新建分组", body.name)
     return ok({"id": gid})
 
@@ -268,7 +350,9 @@ async def group_delete(gid: int, request: Request):
     n = (await _db(request).prepare("SELECT COUNT(*) n FROM projects WHERE group_id=?").bind(gid).first()).n
     if n:
         raise HTTPException(400, f"分组下仍有 {n} 个项目，无法删除")
-    await _db(request).prepare("DELETE FROM groups WHERE id=?").bind(gid).run()
+    r = await _db(request).prepare("DELETE FROM groups WHERE id=?").bind(gid).run()
+    if r.meta.changes == 0:
+        raise HTTPException(404, "分组不存在")
     await _op_record(request, "删除分组", f"#{gid}")
     return ok()
 
@@ -299,8 +383,10 @@ async def project_add(body: ProjectAdd, request: Request):
                    .bind(body.project_code, body.name, body.group_id, body.description, 1 if body.is_activate else 0)
                    .run())
         cid = r.meta.last_row_id
-    except Exception:
-        raise HTTPException(400, "project_code 已存在")
+    except Exception as e:
+        if "UNIQUE" in str(e).upper():
+            raise HTTPException(400, "project_code 已存在")
+        raise HTTPException(500, f"创建项目失败: {e}")
     await _op_record(request, "新建项目", f"{body.name}({body.project_code})")
     return ok({"id": cid})
 
@@ -318,7 +404,10 @@ async def project_status(body: ProjectStatusIn, request: Request):
     row = await _db(request).prepare(f"SELECT * FROM projects WHERE {where}").bind(*args).first()
     if row is None:
         raise HTTPException(404, "项目不存在")
-    await _db(request).prepare(f"UPDATE projects SET is_activate=? WHERE {where}").bind(val, *args).run()
+    if val:
+        await _db(request).prepare(f"UPDATE projects SET is_activate=1 WHERE {where}").bind(*args).run()
+    else:
+        await _db(request).prepare(f"UPDATE projects SET is_activate=0, status='stopped' WHERE {where}").bind(*args).run()
     await _op_record(request, "激活" if val else "停用", f"#{row.id} {row.name} -> {bool(val)}")
     return ok({"is_activate": bool(val)})
 
@@ -326,7 +415,9 @@ async def project_status(body: ProjectStatusIn, request: Request):
 @app.delete(f"{API_PREFIX}/project/delete/{{pid}}")
 async def project_delete(pid: int, request: Request):
     await auth_dep(request)
-    await _db(request).prepare("DELETE FROM projects WHERE id=?").bind(pid).run()
+    r = await _db(request).prepare("DELETE FROM projects WHERE id=?").bind(pid).run()
+    if r.meta.changes == 0:
+        raise HTTPException(404, "项目不存在")
     await _op_record(request, "删除项目", f"#{pid}")
     return ok()
 
